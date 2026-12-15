@@ -1,9 +1,10 @@
 export * as SessionExecution from "./execution.js"
 
-import { Cause, Context, Effect, Exit, Layer } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Schedule } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
+import { StorageFailure } from "../database/storage-failure.js"
 import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -52,6 +53,18 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionExecution") {}
 
 type InterruptReason = "user" | "shutdown"
+
+// Settlement writes are the only durable outcome for a finished turn or subagent report. Keep retrying
+// while storage is transiently unavailable, so a filled disk stalls settlement instead of orphaning it.
+const settlementRetry = Schedule.min([Schedule.exponential("200 millis"), Schedule.spaced("2 seconds")])
+
+function retryTransientStorage<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+  return effect.pipe(
+    Effect.sandbox,
+    Effect.retry({ schedule: settlementRetry, while: StorageFailure.isTransient }),
+    Effect.catch((cause) => Effect.failCause(cause)),
+  )
+}
 
 export function terminal(exit: Exit.Exit<void, SessionRunner.RunError>, reason?: InterruptReason) {
   if (Exit.isSuccess(exit)) return { type: "succeeded" as const }
@@ -182,12 +195,64 @@ export const layer = Layer.effect(
             // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
             const settlement = yield* subagentReport.prepare(sessionID, outcome)
             if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
-            yield* publishTerminal(bus, sessionID, outcome, settlement.commit)
+            const publish = publishTerminal(bus, sessionID, outcome, settlement.commit).pipe(Effect.asVoid)
             // Post-commit delivery is best effort: a retained outbox marker is recovered on the
             // next restart, and a delivery defect must not fail the settled hook.
-            yield* settlement.deliver.pipe(
+            const deliver = settlement.deliver.pipe(
               Effect.ignoreCause({ log: "Error", message: "Subagent report delivery failed" }),
             )
+            const abandon = (cause: Cause.Cause<unknown>) =>
+              settlement.abandon().pipe(
+                Effect.andThen(
+                  Effect.logError("Failed to settle subagent report after terminal write failure", cause).pipe(
+                    Effect.annotateLogs({ sessionID }),
+                  ),
+                ),
+                Effect.as(false),
+              )
+            const committed = yield* publish.pipe(
+              Effect.as(true),
+              Effect.catchCause((cause) => {
+                if (Cause.hasInterrupts(cause)) return Effect.failCause(cause)
+                return Effect.gen(function* () {
+                  yield* Effect.logWarning("Session terminal write failed; attempting subagent fallback", cause).pipe(
+                    Effect.annotateLogs({ sessionID }),
+                  )
+                  if (StorageFailure.isTransient(cause)) {
+                    const retried = yield* publish.pipe(
+                      Effect.as(true),
+                      Effect.catchCause((retryCause) =>
+                        Cause.hasInterrupts(retryCause) ? Effect.failCause(retryCause) : Effect.succeed(false),
+                      ),
+                    )
+                    if (retried) return true
+                  }
+                  const direct = settlement.commit().pipe(Effect.as(true))
+                  return yield* direct.pipe(
+                    Effect.catchCause((directCause) => {
+                      if (Cause.hasInterrupts(directCause)) return Effect.failCause(directCause)
+                      if (!StorageFailure.isTransient(directCause)) return abandon(directCause)
+                      return Effect.logWarning(
+                        "Subagent fallback settlement hit transient storage failure; retrying until storage recovers",
+                        directCause,
+                      ).pipe(
+                        Effect.annotateLogs({ sessionID }),
+                        Effect.andThen(
+                          retryTransientStorage(publish).pipe(
+                            Effect.as(true),
+                            Effect.catchCause((retryCause) =>
+                              Cause.hasInterrupts(retryCause) ? Effect.failCause(retryCause) : abandon(retryCause),
+                            ),
+                          ),
+                        ),
+                      )
+                    }),
+                  )
+                })
+              }),
+            )
+            if (!committed) return
+            yield* deliver
           }),
         ),
     })
@@ -228,12 +293,15 @@ function publishTerminal(
   sessionID: SessionSchema.ID,
   outcome: ReturnType<typeof terminal>,
   commit: (seq: number) => Effect.Effect<void>,
-) {
-  if (outcome.type === "succeeded") return bus.publish(SessionEvent.Execution.Succeeded, { sessionID }, { commit })
+): Effect.Effect<void> {
+  if (outcome.type === "succeeded")
+    return bus.publish(SessionEvent.Execution.Succeeded, { sessionID }, { commit }).pipe(Effect.asVoid)
   if (outcome.type === "interrupted") {
-    return bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: outcome.reason }, { commit })
+    return bus
+      .publish(SessionEvent.Execution.Interrupted, { sessionID, reason: outcome.reason }, { commit })
+      .pipe(Effect.asVoid)
   }
-  return bus.publish(SessionEvent.Execution.Failed, { sessionID, error: outcome.error }, { commit })
+  return bus.publish(SessionEvent.Execution.Failed, { sessionID, error: outcome.error }, { commit }).pipe(Effect.asVoid)
 }
 
 export const node = makeGlobalNode({

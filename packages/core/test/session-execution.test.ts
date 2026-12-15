@@ -67,6 +67,7 @@ import {
   Stream,
 } from "effect"
 import { eq } from "drizzle-orm"
+import { SqlError, UnknownError } from "effect/sql/SqlError"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(
@@ -440,6 +441,187 @@ describe("SessionExecution lifecycle", () => {
         { payload: { text: expect.stringContaining("Subagent cancelled"), metadata: { state: "cancelled" } } },
       ])
       expect(yield* jobs.pendingBackground).toEqual([])
+      expect((yield* claims(database))[child]).toBe(false)
+    }),
+  )
+
+  it.effect("records and delivers a fallback subagent report when the terminal commit fails", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const jobs = yield* Job.Service
+      const parent = Session.ID.make("ses_settlement_fallback_parent")
+      const child = Session.ID.make("ses_settlement_fallback_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+
+      const failure = new AIError({
+        reason: new AIError.Network({
+          message: "database or disk is full",
+          transport: "http",
+          operation: "request",
+        }),
+      })
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const parentDrained = yield* Deferred.make<void>()
+      const context = yield* buildExecution(scope, ({ sessionID }) =>
+        sessionID === child
+          ? Effect.fail(failure)
+          : Deferred.succeed(parentDrained, undefined).pipe(Effect.asVoid),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* bus.project(SessionEvent.Execution.Failed, () =>
+        Effect.die(new Error("simulated terminal write failure")),
+      )
+      yield* jobs.start({
+        id: child,
+        type: "subagent",
+        recovery: {
+          kind: "subagent",
+          parentSessionID: parent,
+          childSessionID: child,
+          agent: "general",
+          description: "Fallback inspection",
+        },
+        background: true,
+        run: execution.resume(child).pipe(Effect.as("unused")),
+      })
+
+      yield* execution.awaitIdle(child)
+      yield* Deferred.await(parentDrained)
+      yield* execution.awaitIdle(parent)
+      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+        {
+          type: "synthetic",
+          payload: {
+            text: expect.stringContaining("database or disk is full"),
+            metadata: { source: "subagent", childID: child, state: "error" },
+          },
+        },
+      ])
+      expect((yield* claims(database))[child]).toBe(false)
+      expect(yield* jobs.pendingBackground).toEqual([])
+    }),
+  )
+
+  it.effect("retries a transient storage failure before settling the subagent report", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const jobs = yield* Job.Service
+      const parent = Session.ID.make("ses_settlement_retry_parent")
+      const child = Session.ID.make("ses_settlement_retry_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+
+      const storageError = new SqlError({
+        reason: new UnknownError({ cause: yield* Effect.promise(() => sqliteFullError()) }),
+      })
+      let attempts = 0
+      yield* bus.project(SessionEvent.Execution.Failed, () => {
+        attempts += 1
+        return attempts === 1 ? Effect.die(storageError) : Effect.void
+      })
+      const failure = new AIError({
+        reason: new AIError.Network({
+          message: "database or disk is full",
+          transport: "http",
+          operation: "request",
+        }),
+      })
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const parentDrained = yield* Deferred.make<void>()
+      const context = yield* buildExecution(scope, ({ sessionID }) =>
+        sessionID === child
+          ? Effect.fail(failure)
+          : Deferred.succeed(parentDrained, undefined).pipe(Effect.asVoid),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* jobs.start({
+        id: child,
+        type: "subagent",
+        recovery: {
+          kind: "subagent",
+          parentSessionID: parent,
+          childSessionID: child,
+          agent: "general",
+          description: "Retried inspection",
+        },
+        background: true,
+        run: execution.resume(child).pipe(Effect.as("unused")),
+      })
+
+      yield* execution.awaitIdle(child)
+      yield* Deferred.await(parentDrained)
+      yield* execution.awaitIdle(parent)
+      expect(attempts).toBe(2)
+      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+        {
+          type: "synthetic",
+          payload: {
+            text: expect.stringContaining("database or disk is full"),
+            metadata: { source: "subagent", childID: child, state: "error" },
+          },
+        },
+      ])
+      expect((yield* claims(database))[child]).toBe(false)
+      expect(yield* jobs.pendingBackground).toEqual([])
+    }),
+  )
+
+  it.effect("settles the job row when the fallback report write also fails", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const baseJobs = yield* Job.Service
+      const jobs: Job.Interface = {
+        ...baseJobs,
+        recordSubagentReport: () => Effect.die(new Error("simulated report write failure")),
+      }
+      const parent = Session.ID.make("ses_settlement_abandon_parent")
+      const child = Session.ID.make("ses_settlement_abandon_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+
+      const failure = new AIError({
+        reason: new AIError.Network({
+          message: "database or disk is full",
+          transport: "http",
+          operation: "request",
+        }),
+      })
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(
+        scope,
+        ({ sessionID }) => (sessionID === child ? Effect.fail(failure) : Effect.void),
+        undefined,
+        jobs,
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* jobs.start({
+        id: child,
+        type: "subagent",
+        recovery: {
+          kind: "subagent",
+          parentSessionID: parent,
+          childSessionID: child,
+          agent: "general",
+          description: "Abandoned inspection",
+        },
+        background: true,
+        run: execution.resume(child).pipe(Effect.as("unused")),
+      })
+
+      yield* execution.awaitIdle(child)
+      expect(yield* jobs.pendingBackground).toMatchObject([
+        {
+          id: child,
+          status: "error",
+          error: expect.stringContaining("database or disk is full"),
+        },
+      ])
       expect((yield* claims(database))[child]).toBe(false)
     }),
   )
@@ -2668,6 +2850,21 @@ function claims(database: Database.Service["Service"]) {
       Effect.orDie,
       Effect.map((rows) => Object.fromEntries(rows.map((row) => [row.id, row.claimed !== null]))),
     )
+}
+
+async function sqliteFullError() {
+  const sqlite = await import("bun:sqlite")
+  const db = new sqlite.Database(":memory:")
+  try {
+    db.run("CREATE TABLE probe (value TEXT)")
+    db.run("PRAGMA max_page_count = 1")
+    db.run("INSERT INTO probe VALUES (?)", ["x".repeat(60_000)])
+  } catch (error) {
+    return error
+  } finally {
+    db.close()
+  }
+  throw new Error("Expected SQLITE_FULL")
 }
 
 function attempts(database: Database.Service["Service"], sessionID: Session.ID) {

@@ -2,7 +2,7 @@ export * as SubagentReport from "./subagent-report.js"
 
 import { Automation } from "@opencode/schema/automation"
 import { CodeModeAgents } from "../../codemode/agents.js"
-import { Effect, Result } from "effect"
+import { Cause, Effect, Result } from "effect"
 import type { Job } from "../../job.js"
 import { SessionBackground } from "../background.js"
 import { SessionInbox } from "../inbox.js"
@@ -154,7 +154,19 @@ export const make = (deps: Deps) => {
     const period = periods.get(sessionID)
     periods.delete(sessionID)
     const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, period?.boundGeneration)
-    const initial = yield* deps.store.get(sessionID)
+    const abandon =
+      jobState.mode === "background"
+        ? () => deps.jobs.abandonSubagentReport(sessionID, jobState.notificationID)
+        : () => Effect.void
+    const rollback = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.failCause(cause)
+            : abandon().pipe(Effect.andThen(Effect.failCause(cause))),
+        ),
+      )
+    const initial = yield* rollback(deps.store.get(sessionID))
     // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.
     if (
       (!initial?.parentID ||
@@ -165,10 +177,11 @@ export const make = (deps: Deps) => {
       return {
         commit: () => deps.store.release(sessionID, period?.startedSeq),
         deliver: Effect.void,
+        abandon,
       }
     }
     const running = initial?.parentID
-      ? yield* SessionBackground.outstanding(deps.jobs, deps.store, sessionID, yield* deps.draining)
+      ? yield* rollback(SessionBackground.outstanding(deps.jobs, deps.store, sessionID, yield* deps.draining))
       : []
 
     const box: { postCommit: PostCommit } = { postCommit: { type: "none" } }
@@ -225,7 +238,7 @@ export const make = (deps: Deps) => {
       }),
     )
 
-    return { commit, deliver }
+    return { commit, deliver, abandon }
   })
 
   return { started, clear, prepare }
