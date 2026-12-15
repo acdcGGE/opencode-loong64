@@ -445,7 +445,7 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
-  it.effect("records and delivers a fallback subagent report when the terminal commit fails", () =>
+  it.effect("preserves the settled rollback and persists the job row when the terminal commit fails", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const bus = yield* Bus.Service
@@ -464,11 +464,8 @@ describe("SessionExecution lifecycle", () => {
       })
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const parentDrained = yield* Deferred.make<void>()
       const context = yield* buildExecution(scope, ({ sessionID }) =>
-        sessionID === child
-          ? Effect.fail(failure)
-          : Deferred.succeed(parentDrained, undefined).pipe(Effect.asVoid),
+        sessionID === child ? Effect.fail(failure) : Effect.void,
       )
       const execution = Context.get(context, SessionExecution.Service)
       yield* bus.project(SessionEvent.Execution.Failed, () =>
@@ -489,19 +486,9 @@ describe("SessionExecution lifecycle", () => {
       })
 
       yield* execution.awaitIdle(child)
-      yield* Deferred.await(parentDrained)
-      yield* execution.awaitIdle(parent)
-      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
-        {
-          type: "synthetic",
-          payload: {
-            text: expect.stringContaining("database or disk is full"),
-            metadata: { source: "subagent", childID: child, state: "error" },
-          },
-        },
-      ])
-      expect((yield* claims(database))[child]).toBe(false)
-      expect(yield* jobs.pendingBackground).toEqual([])
+      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+      expect((yield* claims(database))[child]).toBe(true)
+      expect(yield* jobs.pendingBackground).toMatchObject([{ id: child, status: "error" }])
     }),
   )
 
@@ -571,7 +558,7 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
-  it.effect("settles the job row when the fallback report write also fails", () =>
+  it.effect("settles the job row when the report commit fails", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const baseJobs = yield* Job.Service
@@ -619,10 +606,11 @@ describe("SessionExecution lifecycle", () => {
         {
           id: child,
           status: "error",
-          error: expect.stringContaining("database or disk is full"),
+          error: expect.stringContaining("simulated report write failure"),
         },
       ])
-      expect((yield* claims(database))[child]).toBe(false)
+      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+      expect((yield* claims(database))[child]).toBe(true)
     }),
   )
 
