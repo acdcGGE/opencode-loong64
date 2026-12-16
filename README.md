@@ -26,6 +26,7 @@ opencode 的 LoongArch64（loong64，glibc ≤ 2.38）构建配方：包含 `1.1
     ├── build-deps.sh                 # 1.19.6 依赖
     ├── build-deps-251.sh             # 2.5.1 / cli-rs 依赖
     ├── build-opencode.sh             # 1.19.6 构建 + 打包
+    ├── opencode-wrapper.sh           # opencode 启动 wrapper（运行时库路径 + 禁用 Bun JIT）
     ├── build-opencode-251.sh         # 2.5.1 构建 + 打包
     └── build-cli-rs.sh               # cli-rs 构建 + 打包
 ```
@@ -77,12 +78,12 @@ work/out/
 │   ├── opencode-linux-loong64-1.19.6.tgz
 │   └── opencode-ai-1.19.6.tgz
 ├── opencode-2.5.1/
-│   ├── opencode-linux-loong64.tar.gz        # opencode + 4 个 sidecar
+│   ├── opencode-linux-loong64.tar.gz        # wrapper + opencode.bin + 4 个 sidecar + 运行时库
 │   ├── opencode-cli-linux-loong64-2.5.1.tgz # @opencode/cli-linux-loong64
-│   └── opencode-cli-2.5.1.tgz               # @opencode/cli（postinstall 复制 sidecar）
+│   └── opencode-cli-2.5.1.tgz               # @opencode/cli（postinstall 复制全部 bin 文件并设 755）
 └── cli-rs/
     ├── opencode-native-0.1.0-preview.6-loongarch64-unknown-linux-gnu.tar.gz
-    └── SHA256SUMS                           # 内含 opencode-native + opencode 2.5.1 + sidecars + opencode.version
+    └── SHA256SUMS                           # 含 opencode-native + opencode 2.5.1（wrapper/opencode.bin/sidecar/运行时库）+ opencode.version
 ```
 
 ## 2.5.1 / cli-rs 适配要点
@@ -97,6 +98,17 @@ work/out/
 - **opencode-pty**：Ghostty 依赖 Zig 0.16.0；脚本预取 arocc / zigimg 到 Zig 缓存后由 cargo 交叉编译。
 - **bun-pty**：`@lydell/node-pty` 的内部 PTY 由 bun-pty 的 `librust_pty.so` 提供，bun-pty 的 `portable-pty 0.8.1 -> nix 0.25.1` 需补 loongarch64 ioctl cfg。
 - **cli-rs**：`opentui-sys` 0.9.15 的 `TARGETS` 加入 `loongarch64-unknown-linux-gnu`，链接本地交叉编译的 `libopentui.a`（Zig 0.17.1 + glibc 2.36）；产物与 opencode 2.5.1 服务端、sidecar 和 `opencode.version` 同目录打包。
+- **运行时库与 wrapper**：Bun 1.4.0 依赖 ICU 78、libstdc++（`CXXABI_1.3.15`，GCC 16）与 libgcc_s；Deepin 25 实机只有 ICU 74 / libstdc++ 0.32，因此把 sysroot 的 `libicui18n.so.78`、`libicuuc.so.78`、`libicudata.so.78`、`libstdc++.so.6`、`libgcc_s.so.1` 随包附带到 `bin/`，由 `bin/opencode` wrapper 设置 `LD_LIBRARY_PATH=$DIR` 后 `exec opencode.bin`。
+- **Bun JIT 规避**：Bun 1.4.0（loong64）的 JavaScriptCore JIT 在实机上编译一段时间后会破坏服务端认证判断（`serve` 就绪约 1 秒后所有合法 Basic 请求变成 401，TUI 因此报 `UnauthorizedError` / `Data migration failed`；关 JIT 则稳定）。wrapper 默认设置 `BUN_JSC_useJIT=0`（已设置时尊重外部值），opencode 2.5.1 与 cli-rs 均通过该 wrapper 启动服务端。
+
+## 实机验证
+
+在 Deepin 25（LoongArch64，GLIBC 2.38）实机验证通过：
+
+- `opencode --version` → `opencode v2.5.1`；`debug agents --standalone` 正常返回 JSON。
+- `opencode --standalone` TUI 正常渲染（Build 代理、未配置 provider 提示），无 401/4xx、无 `Data migration failed` 弹窗。
+- `opencode-native --version` → `opencode-native v0.1.0-preview.6`；`--standalone` TUI 正常渲染，无认证错误，`session list --standalone` 正常退出。
+- 所有二进制与附带运行时库均满足 GLIBC ≤ 2.38。
 
 ## 参考资料
 

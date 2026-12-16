@@ -69,8 +69,10 @@ PKG="$OUT/cli-rs/$NAME"
 rm -rf "$PKG"
 mkdir -p "$PKG"
 install -m755 "$BIN" "$PKG/opencode-native"
-for f in opencode libopentui.so libfff_c.so librust_pty.so parcel-watcher.node; do
-  install -m755 "$OC_DIST/$f" "$PKG/$f"
+# 带上 opencode 服务端（opencode.bin + wrapper）、全部 sidecar 与运行时库
+for f in "$OC_DIST"/*; do
+  [ -f "$f" ] || continue
+  install -m755 "$f" "$PKG/$(basename "$f")"
 done
 printf '%s\n' "$OC_VERSION" > "$PKG/opencode.version"
 cp "$SRC/LICENSE" "$PKG/LICENSE" 2>/dev/null || true

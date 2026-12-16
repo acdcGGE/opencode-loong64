@@ -84,10 +84,20 @@ OPENCODE_RG_BIN="$DEPS/ripgrep/rg" \
 OPENCODE_PTY_BIN="$DEPS/opencode-pty/opencode-pty" \
 "$QEMU" -L "$SYSROOT" "$BUN_LOONG64" run script/build.ts --single --skip-install --skip-web-ui
 
-# 6. 打包
+# 6. 打入运行时库、wrapper 并打包
 DIST="$SRC/packages/cli/dist/cli-linux-loong64"
 PKG_OUT="$OUT/opencode-$OC_VERSION"
 mkdir -p "$PKG_OUT"
+# Bun 1.4.0 链接 ICU 78 / 较新的 libstdc++，Deepin 25 等 loong64 发行版自带的版本不够新，
+# 将 sysroot 中的运行时库随包附带，由 wrapper 通过 LD_LIBRARY_PATH 加载。
+for lib in libicui18n.so.78 libicuuc.so.78 libicudata.so.78 libstdc++.so.6 libgcc_s.so.1; do
+  src="$SYSROOT/usr/lib/$lib"
+  [ -e "$src" ] || { echo "missing runtime library in sysroot: $src" >&2; exit 1; }
+  cp -Lf "$src" "$DIST/bin/$lib"
+  chmod 755 "$DIST/bin/$lib"
+done
+mv -f "$DIST/bin/opencode" "$DIST/bin/opencode.bin"
+install -m755 "$ROOT/scripts/opencode-wrapper.sh" "$DIST/bin/opencode"
 chmod -R u+rwX,go+rX "$DIST"
 (cd "$DIST/bin" && tar -czf "$PKG_OUT/opencode-linux-loong64.tar.gz" *)
 (cd "$DIST" && npm pack --pack-destination "$PKG_OUT" >/dev/null)
@@ -135,7 +145,7 @@ for (const name of fs.readdirSync(sourceDir)) {
   if (!fs.statSync(source).isFile()) continue
   const target = path.join(targetDir, name)
   fs.copyFileSync(source, target)
-  fs.chmodSync(target, name === "opencode" || name.endsWith(".so") || name.endsWith(".node") ? 0o755 : 0o644)
+  fs.chmodSync(target, 0o755)
 }
 console.log(`OpenCode ${packageJson.version} installed for linux-loong64`)
 EOF
