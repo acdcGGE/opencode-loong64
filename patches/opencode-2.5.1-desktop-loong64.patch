@@ -1,0 +1,239 @@
+diff --git a/packages/desktop/electron-builder.config.ts b/packages/desktop/electron-builder.config.ts
+index 2def6dbd..dc05b51c 100644
+--- a/packages/desktop/electron-builder.config.ts
++++ b/packages/desktop/electron-builder.config.ts
+@@ -116,12 +116,35 @@ const getBase = (appId: string): Configuration => {
+       "!**/node_modules/js-yaml/dist/{js-yaml.js,js-yaml.min.js,*.map}",
+       "!**/node_modules/js-yaml/bin{,/**/*}",
+     ],
+-    asarUnpack: ["**/node_modules/ffi-rs/**/*", `**/node_modules/@yuuang/ffi-rs-${binding}/**/*`],
++    asarUnpack: [
++      "**/node_modules/ffi-rs/**/*",
++      `**/node_modules/@yuuang/ffi-rs-${binding}/**/*`,
++      `**/node_modules/${nodePtyPackage(target.target)}/**/*`,
++    ],
+     extraResources: [
+       {
+         from: "resources/",
+         to: "",
+-        filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"],
++        filter: [
++          "opencode-cli",
++          "opencode-cli.exe",
++          "opencode-cli.version",
++          ...(target.cpu === "loong64"
++            ? [
++                "icons/**/*",
++                "opencode.bin",
++                "libopentui.so",
++                "libfff_c.so",
++                "librust_pty.so",
++                "parcel-watcher.node",
++                "libicui18n.so.78",
++                "libicuuc.so.78",
++                "libicudata.so.78",
++                "libstdc++.so.6",
++                "libgcc_s.so.1",
++              ]
++            : []),
++        ],
+       },
+     ],
+     // Electron stores cookies in plain text by default. The browser pane keeps sign-ins, so encrypt them with the OS
+@@ -145,7 +168,8 @@ const getBase = (appId: string): Configuration => {
+       const arch = Arch[context.arch]
+ 
+       // The --arm64 flag picks Electron while OPENCODE_TARGET picks the CLI and node-pty, so they can disagree.
+-      if (arch !== "x64" && arch !== "arm64") throw new Error(`Unsupported desktop architecture: ${arch}`)
++      if (arch !== "x64" && arch !== "arm64" && arch !== "loong64")
++        throw new Error(`Unsupported desktop architecture: ${arch}`)
+ 
+       if (arch !== target.cpu) throw new Error(`Packaging ${arch} Electron with the ${target.target} CLI`)
+       const resources = context.packager.getResourcesDir(context.appOutDir)
+@@ -155,7 +179,40 @@ const getBase = (appId: string): Configuration => {
+       const file = await stat(cli)
+ 
+       if (!file.isFile() || file.size === 0) throw new Error(`Bundled CLI must be a non-empty file: ${cli}`)
+-      await NativeArch.verify(cli, arch)
++      if (target.cpu === "loong64") {
++        // The loong64 CLI is a launcher script: verify the real ELF and every companion it loads.
++        const companions = [
++          "opencode.bin",
++          "libopentui.so",
++          "libfff_c.so",
++          "librust_pty.so",
++          "parcel-watcher.node",
++          "libicui18n.so.78",
++          "libicuuc.so.78",
++          "libicudata.so.78",
++          "libstdc++.so.6",
++          "libgcc_s.so.1",
++        ]
++        for (const name of companions) {
++          const companion = path.join(resources, name)
++          const info = await stat(companion)
++          if (!info.isFile() || info.size === 0) throw new Error(`Bundled CLI companion missing or empty: ${companion}`)
++        }
++        await NativeArch.verify(path.join(resources, "opencode.bin"), arch)
++        if (context.electronPlatformName === "linux") {
++          const addon = path.join(
++            resources,
++            "app.asar.unpacked/node_modules",
++            nodePtyPackage(target.target),
++            "prebuilds/linux-loong64/pty.node",
++          )
++          const info = await stat(addon)
++          if (!info.isFile() || info.size === 0) throw new Error(`Bundled node-pty must be a non-empty file: ${addon}`)
++          await NativeArch.verify(addon, arch)
++        }
++      } else {
++        await NativeArch.verify(cli, arch)
++      }
+       const version = path.join(path.dirname(cli), "opencode-cli.version")
+ 
+       if ((await stat(version)).size === 0) throw new Error(`Bundled CLI version must be a non-empty file: ${version}`)
+@@ -227,7 +284,7 @@ const getBase = (appId: string): Configuration => {
+     linux: {
+       icon: `resources/icons`,
+       category: "Development",
+-      executableName: linuxExecutableName(appId),
++      executableName: target.cpu === "loong64" ? "opencode-desktop" : linuxExecutableName(appId),
+       // Derive the installed `.desktop` filename from `desktopName`
+       // (`ai.opencode.desktop.desktop` for prod) instead of `executableName`,
+       // so window association is unaffected by the executable rename above.
+diff --git a/packages/desktop/package.json b/packages/desktop/package.json
+index d8623866..fceff16a 100644
+--- a/packages/desktop/package.json
++++ b/packages/desktop/package.json
+@@ -60,6 +60,7 @@
+     "@lydell/node-pty-darwin-arm64": "1.2.0-beta.12",
+     "@lydell/node-pty-darwin-x64": "1.2.0-beta.12",
+     "@lydell/node-pty-linux-arm64": "1.2.0-beta.12",
++    "@lydell/node-pty-linux-loong64": "1.2.0-beta.12",
+     "@lydell/node-pty-linux-x64": "1.2.0-beta.12",
+     "@lydell/node-pty-win32-arm64": "1.2.0-beta.12",
+     "@lydell/node-pty-win32-x64": "1.2.0-beta.12"
+diff --git a/packages/desktop/script/utils.ts b/packages/desktop/script/utils.ts
+index c81406b4..fdd2b0f9 100644
+--- a/packages/desktop/script/utils.ts
++++ b/packages/desktop/script/utils.ts
+@@ -1,4 +1,4 @@
+-import { chmod, copyFile, mkdtemp, rm } from "node:fs/promises"
++import { chmod, copyFile, mkdtemp, readdir, rm } from "node:fs/promises"
+ import { tmpdir } from "node:os"
+ import { dirname, join } from "node:path"
+ import { Option, Schema } from "effect"
+@@ -56,6 +56,12 @@ export const CLI_BINARIES: Array<{ target: string; package: string; os: string;
+     os: "linux",
+     cpu: "arm64",
+   },
++  {
++    target: "linux-loong64",
++    package: "@opencode/cli-linux-loong64",
++    os: "linux",
++    cpu: "loong64",
++  },
+ ]
+ 
+ function nativeTarget() {
+@@ -65,7 +71,7 @@ function nativeTarget() {
+ 
+   if (platform === "win32") return arch === "arm64" ? "windows-arm64" : "windows-x64"
+ 
+-  if (platform === "linux") return arch === "arm64" ? "linux-arm64" : "linux-x64"
++  if (platform === "linux") return arch === "arm64" ? "linux-arm64" : arch === "loong64" ? "linux-loong64" : "linux-x64"
+   throw new Error(`Unsupported platform: ${platform}/${arch}`)
+ }
+ 
+@@ -109,9 +115,21 @@ export async function copyBuiltCliToResources(root: string, dest = windowsify("r
+ // 200 MB binary on first launch.
+ async function copyCliToResources(pkg: string, dest: string) {
+   const cli = getCurrentCli()
+-  await copyFile(join(pkg, "bin", cli.os === "win32" ? "opencode.exe" : "opencode"), dest)
++  const binDir = join(pkg, "bin")
++  await copyFile(join(binDir, cli.os === "win32" ? "opencode.exe" : "opencode"), dest)
+   await prepareCli(dest)
+ 
++  // loong64 CLI is a launcher script plus the real binary, sidecars and runtime libraries in bin/.
++  // Put every companion beside the staged launcher so it resolves `dirname($0)/opencode.bin`.
++  if (cli.cpu === "loong64") {
++    for (const name of await readdir(binDir)) {
++      if (name === "opencode") continue
++      const companion = join(dirname(dest), name)
++      await copyFile(join(binDir, name), companion)
++      await chmod(companion, 0o755)
++    }
++  }
++
+   const manifest = Option.getOrUndefined(
+     Schema.decodeUnknownOption(Manifest)(await Bun.file(join(pkg, "package.json")).text()),
+   )
+diff --git a/packages/desktop/src/main/service/desktop-cli.ts b/packages/desktop/src/main/service/desktop-cli.ts
+index 7d14ee32..2cfca49e 100644
+--- a/packages/desktop/src/main/service/desktop-cli.ts
++++ b/packages/desktop/src/main/service/desktop-cli.ts
+@@ -141,6 +141,21 @@ const VersionCache = Schema.Struct({ path: Schema.String, identity: Schema.Strin
+ 
+ const ExecFailure = Schema.Struct({ stdout: Schema.optional(Schema.String), stderr: Schema.optional(Schema.String) })
+ 
++// The loong64 CLI is a launcher script that runs opencode.bin and loads sidecars and runtime
++// libraries from its own directory. Stage every companion next to the launcher.
++const CLI_COMPANIONS = [
++  "opencode.bin",
++  "libopentui.so",
++  "libfff_c.so",
++  "librust_pty.so",
++  "parcel-watcher.node",
++  "libicui18n.so.78",
++  "libicuuc.so.78",
++  "libicudata.so.78",
++  "libstdc++.so.6",
++  "libgcc_s.so.1",
++]
++
+ const installCli = Effect.fn("DesktopCli.install")(function* (source: string, version: string) {
+   const fs = yield* FileSystem.FileSystem
+   const path = yield* Path.Path
+@@ -148,22 +163,39 @@ const installCli = Effect.fn("DesktopCli.install")(function* (source: string, ve
+   const stage = stageName(version)
+   const directory = path.join(app.getPath("userData"), "cli", stage)
+   const destination = path.join(directory, executableName())
++  const sourceDir = path.dirname(source)
++
++  const companionSources = CLI_COMPANIONS.map((name) => path.join(sourceDir, name)).filter((file) => existsSync(file))
+ 
+-  if (existsSync(destination)) {
++  if (existsSync(destination) && companionSources.every((file) => existsSync(path.join(directory, path.basename(file))))) {
+     yield* Effect.logInfo("v2 CLI staged executable reused", { path: destination, version })
+ 
+     return destination
+   }
+ 
+-  const temp = destination + `.${process.pid}.tmp`
+   yield* fs.makeDirectory(directory, { recursive: true })
++  // Stage companions before the launcher: the launcher being present marks the stage complete.
++  yield* Effect.forEach(
++    companionSources,
++    Effect.fnUntraced(function* (file) {
++      const name = path.basename(file)
++      const target = path.join(directory, name)
++      const temp = target + `.${process.pid}.tmp`
++      yield* fs.copyFile(file, temp)
++      if (process.platform !== "win32") yield* fs.chmod(temp, 0o755)
++      yield* fs.rename(temp, target)
++    }),
++    { concurrency: 1 },
++  )
++
++  const temp = destination + `.${process.pid}.tmp`
+   yield* fs.copyFile(source, temp)
+ 
+   if (process.platform !== "win32") yield* fs.chmod(temp, 0o755)
+   yield* fs
+     .rename(temp, destination)
+     .pipe(Effect.catch((error) => fs.remove(temp, { force: true }).pipe(Effect.andThen(Effect.fail(error)))))
+-  yield* Effect.logInfo("v2 CLI executable staged", { source, path: destination, version })
++  yield* Effect.logInfo("v2 CLI executable staged", { source, path: destination, version, companions: companionSources.length })
+ 
+   return destination
+ })
