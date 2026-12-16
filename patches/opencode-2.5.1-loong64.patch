@@ -1,0 +1,370 @@
+diff --git a/package.json b/package.json
+index 23d1b06c..72db5e31 100644
+--- a/package.json
++++ b/package.json
+@@ -5,7 +5,7 @@
+   "version": "2.5.1",
+   "private": true,
+   "type": "module",
+-  "packageManager": "bun@1.4.4",
++  "packageManager": "bun@1.4.0",
+   "scripts": {
+     "dev": "bun run --cwd packages/cli src/index.ts",
+     "dev:live": "sh -c 'OPENCODE_TUI_CHANNEL=dev OPENCODE_PASSWORD=\"$(opencode service get password)\" exec bun run dev \"$@\" --server \"$(opencode service status)\"' --",
+diff --git a/packages/cli/script/app-assets.ts b/packages/cli/script/app-assets.ts
+index 7df12c14..24034fc5 100644
+--- a/packages/cli/script/app-assets.ts
++++ b/packages/cli/script/app-assets.ts
+@@ -5,15 +5,17 @@ import { brotliCompress, constants } from "node:zlib"
+ import { AppArchive } from "../src/app-archive"
+ import { collectFiles } from "./files"
+ 
+-export async function buildAppArchive(channel: string, version: string, options?: { skipBuild?: boolean }) {
++export async function buildAppArchive(channel: string, version: string, options?: { skipBuild?: boolean; prebuilt?: boolean }) {
+   if (options?.skipBuild) return AppArchive.encode([])
+   const root = path.resolve(import.meta.dirname, "../../app")
+-  await $`bun run build`.cwd(root).env({
+-    ...process.env,
+-    OPENCODE_CHANNEL: channel,
+-    VITE_OPENCODE_SERVER_MODE: "origin",
+-    VITE_OPENCODE_VERSION: version,
+-  })
++  if (!options?.prebuilt) {
++    await $`bun run build`.cwd(root).env({
++      ...process.env,
++      OPENCODE_CHANNEL: channel,
++      VITE_OPENCODE_SERVER_MODE: "origin",
++      VITE_OPENCODE_VERSION: version,
++    })
++  }
+   return AppArchive.encode(
+     await Promise.all(
+       (await collectFiles(path.join(root, "dist")))
+diff --git a/packages/cli/script/build.ts b/packages/cli/script/build.ts
+index 6e5b6391..fcf2fe4b 100755
+--- a/packages/cli/script/build.ts
++++ b/packages/cli/script/build.ts
+@@ -2,8 +2,10 @@
+ 
+ import { $ } from "bun"
+ import { createHash } from "node:crypto"
++import fs from "fs"
+ import { mkdir, rm } from "fs/promises"
+ import path from "path"
++import { createRequire } from "module"
+ import { Script } from "@opencode/script"
+ import { embed } from "@opencode/script/highlights"
+ import { createSolidTransformPlugin } from "@opentui/solid/bun-plugin"
+@@ -39,14 +41,126 @@ const solidPlugin = createSolidTransformPlugin()
+ const highlights = Script.preview ? undefined : embed(process.env.OPENCODE_RELEASE_NOTES)
+ const releaseAssets = new Map<string, Promise<Map<string, string>>>()
+ const modelsSnapshot = modelsSnapshotPlugin(await bundledModelsSnapshot())
++const requireFromCli = createRequire(path.join(dir, "package.json"))
++
++const ensureOpenTUIBabelPresetForBunIsolatedInstall = () => {
++  let solidEntry: string
++  let corePackageJson: string
++  let presetPackageJson: string
++  try {
++    solidEntry = requireFromCli.resolve("@opentui/solid")
++    corePackageJson = requireFromCli.resolve("@babel/core/package.json", { paths: [solidEntry] })
++    presetPackageJson = requireFromCli.resolve("@babel/preset-typescript/package.json", { paths: [solidEntry] })
++  } catch {
++    return
++  }
++
++  const coreRoot = path.dirname(fs.realpathSync(corePackageJson))
++  const presetRoot = path.dirname(fs.realpathSync(presetPackageJson))
++  const link = path.join(path.dirname(coreRoot), "preset-typescript")
++  if (fs.existsSync(link)) return
++  fs.symlinkSync(presetRoot, link, "dir")
++}
++
++ensureOpenTUIBabelPresetForBunIsolatedInstall()
++
++const opentuiLoong64Sidecar = "libopentui.so"
++const parcelWatcherLoong64Sidecar = "parcel-watcher.node"
++const fffLoong64Sidecar = "libfff_c.so"
++const bunPtyLoong64Sidecar = "librust_pty.so"
++
++const requireLoong64Dep = (env: string, label: string) => {
++  const value = process.env[env]
++  if (value && fs.existsSync(value)) return fs.realpathSync(value)
++  throw new Error(`Missing ${label}: set ${env} to the built loong64 artifact`)
++}
++
++const createOpenTUILoong64NativePlugin = (sidecar: string): BunPlugin => ({
++  name: "opencode-opentui-loong64-native-sidecar",
++  setup(build) {
++    build.onLoad({ filter: /@opentui[/\\]core[/\\](?:chunk-bun-[^/]+|index\.bun)\.js$/ }, async (args) => {
++      const contents = await Bun.file(args.path).text()
++      const pointerNeedle = 'var pointerSize = process.arch === "x64" || process.arch === "arm64" ? 8 : 4;'
++      const resolveNeedle = [
++        "async function resolveNativeLibraryPath() {",
++        "  const asset = getNativeAssetDescriptor(getCurrentNodeAssetTarget());",
++      ].join("\n")
++      if (!contents.includes(resolveNeedle)) return
++      const pointerReplacement =
++        'var pointerSize = process.arch === "x64" || process.arch === "arm64" || process.arch === "loong64" ? 8 : 4;'
++      const resolveReplacement = [
++        "async function resolveNativeLibraryPath() {",
++        '  if (process.platform === "linux" && process.arch === "loong64") {',
++        "    return __opencodeLoong64Join(__opencodeLoong64Dirname(process.execPath), " +
++          JSON.stringify(sidecar) +
++          ");",
++        "  }",
++        "  const asset = getNativeAssetDescriptor(getCurrentNodeAssetTarget());",
++      ].join("\n")
++      const patched = contents.replace(pointerNeedle, pointerReplacement).replace(resolveNeedle, resolveReplacement)
++      return {
++        loader: "js",
++        contents:
++          'import { dirname as __opencodeLoong64Dirname, join as __opencodeLoong64Join } from "path"\n' + patched,
++      }
++    })
++  },
++})
++
++const createFFFLoong64NativePlugin = (sidecar: string): BunPlugin => ({
++  name: "opencode-fff-loong64-native-sidecar",
++  setup(build) {
++    build.onLoad({ filter: /@ff-labs[/\\]fff-bun[/\\]src[/\\]embedded\.ts$/ }, () => ({
++      loader: "ts",
++      contents:
++        'import path from "path"\nexport const embeddedLibPath: string | null = path.join(path.dirname(process.execPath), ' +
++        JSON.stringify(sidecar) +
++        ")",
++    }))
++    build.onLoad({ filter: /@ff-labs[/\\]fff-bun[/\\]src[/\\]ffi\.ts$/ }, async (args) => {
++      const contents = await Bun.file(args.path).text()
++      const needle = [
++        '  const isEmbedded = embeddedLibPath?.includes("$bunfs") ?? false;',
++        '  const binaryPath = isEmbedded ? embeddedLibPath : (findBinary() ?? embeddedLibPath);',
++      ].join("\n")
++      if (!contents.includes(needle)) return
++      return {
++        loader: "ts",
++        contents: contents.replace(needle, "  const binaryPath = embeddedLibPath ?? findBinary();"),
++      }
++    })
++  },
++})
++
++const createBunPtyLoong64NativePlugin = (sidecar: string): BunPlugin => ({
++  name: "opencode-bun-pty-loong64-native-sidecar",
++  setup(build) {
++    build.onLoad({ filter: /bun-pty[/\\]src[/\\]terminal\.ts$/ }, async (args) => {
++      const contents = await Bun.file(args.path).text()
++      const start = contents.indexOf("function resolveLibPath(): string {")
++      const end = contents.indexOf("const libPath = resolveLibPath();")
++      if (start === -1 || end === -1) return
++      const replacement = [
++        "function resolveLibPath(): string {",
++        "  const env = process.env.BUN_PTY_LIB;",
++        "  if (env && existsSync(env)) return env;",
++        "  return join(dirname(process.execPath), " + JSON.stringify(sidecar) + ");",
++        "}",
++        "",
++      ].join("\n")
++      return { loader: "ts", contents: contents.slice(0, start) + replacement + contents.slice(end) }
++    })
++  },
++})
+ 
+ const allTargets: {
+   os: string
+-  arch: "arm64" | "x64"
++  arch: "arm64" | "x64" | "loong64"
+   abi?: "musl"
+   avx2?: false
+ }[] = [
+   { os: "linux", arch: "arm64" },
++  { os: "linux", arch: "loong64" },
+   { os: "linux", arch: "x64" },
+   { os: "linux", arch: "x64", avx2: false },
+   { os: "linux", arch: "arm64", abi: "musl" },
+@@ -76,7 +190,13 @@ if (!targets.length) throw new Error(`Unknown build target: ${requestedTarget}`)
+ if (!skipInstall)
+   await $`bun install --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]} @opencode/pty@${pkg.dependencies["@opencode/pty"]}`
+ const appArchive = path.join(dir, ".cache", "bun-app-archive.bin")
+-await Bun.write(appArchive, await buildAppArchive(Script.channel, Script.version, { skipBuild: skipWebUi }))
++await Bun.write(
++  appArchive,
++  await buildAppArchive(Script.channel, Script.version, {
++    skipBuild: skipWebUi && process.env.OPENCODE_PREBUILT_WEB_UI !== "1",
++    prebuilt: process.env.OPENCODE_PREBUILT_WEB_UI === "1",
++  }),
++)
+ const appAssetsPlugin: BunPlugin = {
+   name: "opencode-app-assets",
+   setup(build) {
+@@ -119,16 +239,17 @@ const pluginRuntimePlugin: BunPlugin = {
+ }
+ // Bun drops `export * from "ws"` in this sideEffects-free module, leaving NodeWS.WebSocketServer undefined and
+ // failing every WebSocket upgrade in the compiled binary. Bun's built-in ws has no PerMessageDeflate.
+-const wsReexportPlugin: BunPlugin = {
++const createWsReexportPlugin = (loong64: boolean): BunPlugin => ({
+   name: "ws-named-reexports",
+   setup(build) {
+     build.onLoad({ filter: /platform-node-shared[/\\]dist[/\\]NodeWS\.js$/ }, () => ({
+-      contents:
+-        'export { createWebSocketStream, extension, Receiver, Sender, subprotocol, WebSocket, WebSocketServer } from "ws"',
++      contents: loong64
++        ? 'export { createWebSocketStream, Receiver, Sender, WebSocket, WebSocketServer } from "ws"'
++        : 'export { createWebSocketStream, extension, Receiver, Sender, subprotocol, WebSocket, WebSocketServer } from "ws"',
+       loader: "js",
+     }))
+   },
+-}
++})
+ 
+ for (const item of targets) {
+   const opencodePty = await resolveOpencodePty({
+@@ -176,7 +297,12 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+     name: "parcel-watcher-binding",
+     setup(build) {
+       build.onLoad({ filter: /filesystem[/\\]watcher-binding\.ts$/ }, () => ({
+-        contents: `export default () => require(${JSON.stringify(parcelWatcherPackage)})`,
++        contents:
++          item.os === "linux" && item.arch === "loong64"
++            ? 'import { createRequire } from "module"\nimport path from "path"\nconst requireNative = createRequire(import.meta.url)\nexport default function load() { return requireNative(path.join(path.dirname(process.execPath), ' +
++              JSON.stringify(parcelWatcherLoong64Sidecar) +
++              ")) }"
++            : `export default () => require(${JSON.stringify(parcelWatcherPackage)})`,
+         loader: "js",
+       }))
+     },
+@@ -184,7 +310,7 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+   // The machine link's Iroh binding: this target's native package is embedded, and a target with none (Intel Macs)
+   // gets `undefined`, which the server takes as Iroh being unavailable.
+   const irohPackage =
+-    item.os === "darwin" && item.arch === "x64"
++    (item.os === "darwin" && item.arch === "x64") || (item.os === "linux" && item.arch === "loong64")
+       ? undefined
+       : `@number0/iroh-${item.os}-${item.arch}${item.os === "linux" ? `-${item.abi === "musl" ? "musl" : "gnu"}` : item.os === "win32" ? "-msvc" : ""}`
+   const irohBindingPlugin: BunPlugin = {
+@@ -196,6 +322,22 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+       }))
+     },
+   }
++  const opentuiLoong64Library =
++    item.os === "linux" && item.arch === "loong64"
++      ? requireLoong64Dep("OPENTUI_LOONG64_LIB", "libopentui.so")
++      : undefined
++  const parcelWatcherLoong64Binding =
++    item.os === "linux" && item.arch === "loong64"
++      ? requireLoong64Dep("PARCEL_WATCHER_LOONG64_NODE", "watcher.node")
++      : undefined
++  const fffLoong64Library =
++    item.os === "linux" && item.arch === "loong64"
++      ? requireLoong64Dep("FFF_LOONG64_LIB", "libfff_c.so")
++      : undefined
++  const bunPtyLoong64Library =
++    item.os === "linux" && item.arch === "loong64"
++      ? requireLoong64Dep("BUN_PTY_LOONG64_LIB", "librust_pty.so")
++      : undefined
+   const target = targetName(item)
+   const name = target.replace(binary, "cli")
+   const executablePath = await compileExecutable(item)
+@@ -211,16 +353,19 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+       opencodePtyPlugin,
+       ripgrepPlugin,
+       pluginRuntimePlugin,
+-      wsReexportPlugin,
++      createWsReexportPlugin(item.os === "linux" && item.arch === "loong64"),
+       simulationGraphPlugin,
+       modelsSnapshot,
++      ...(opentuiLoong64Library ? [createOpenTUILoong64NativePlugin(opentuiLoong64Sidecar)] : []),
++      ...(fffLoong64Library ? [createFFFLoong64NativePlugin(fffLoong64Sidecar)] : []),
++      ...(bunPtyLoong64Library ? [createBunPtyLoong64NativePlugin(bunPtyLoong64Sidecar)] : []),
+     ],
+     external: ["node-gyp"],
+     format: "esm",
+-    minify: true,
+-    bytecode: true,
++    minify: item.arch !== "loong64",
++    bytecode: item.arch !== "loong64",
+     sourcemap: Script.channel === "dev" || Script.channel === "local" ? "inline" : "none",
+-    splitting: true,
++    splitting: item.arch !== "loong64",
+     compile: {
+       autoloadBunfig: false,
+       autoloadDotenv: false,
+@@ -256,6 +401,17 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+     process.exit(1)
+   }
+   verifySimulationGraph(simulationInputs)
++  if (opentuiLoong64Library && parcelWatcherLoong64Binding && fffLoong64Library && bunPtyLoong64Library) {
++    const binDir = path.join(outdir, name, "bin")
++    for (const [source, dest] of [
++      [opentuiLoong64Library, opentuiLoong64Sidecar],
++      [parcelWatcherLoong64Binding, parcelWatcherLoong64Sidecar],
++      [fffLoong64Library, fffLoong64Sidecar],
++      [bunPtyLoong64Library, bunPtyLoong64Sidecar],
++    ] as const) {
++      await fs.promises.copyFile(source, path.join(binDir, dest))
++    }
++  }
+   await NativeArch.verify(path.join(outdir, name, "bin", item.os === "win32" ? `${binary}.exe` : binary), item.arch)
+ 
+   await Bun.write(
+diff --git a/packages/cli/script/opencode-pty.ts b/packages/cli/script/opencode-pty.ts
+index 5b1c45e4..7ee0f6cb 100644
+--- a/packages/cli/script/opencode-pty.ts
++++ b/packages/cli/script/opencode-pty.ts
+@@ -20,7 +20,7 @@ const pty = createRequire(core.resolve("@opencode/pty/package.json"))
+ 
+ export async function resolveOpencodePty(target: Target): Promise<OpencodePtyAsset | undefined> {
+   if (target.platform !== "darwin" && target.platform !== "linux" && target.platform !== "win32") return undefined
+-  if (target.arch !== "arm64" && target.arch !== "x64") return undefined
++  if (target.arch !== "arm64" && target.arch !== "x64" && target.arch !== "loong64") return undefined
+ 
+   const suffix = [target.platform, target.arch, target.platform === "linux" ? (target.libc ?? "glibc") : undefined]
+     .filter(Boolean)
+diff --git a/packages/cli/script/ripgrep.ts b/packages/cli/script/ripgrep.ts
+index d1766681..f57ab8a4 100644
+--- a/packages/cli/script/ripgrep.ts
++++ b/packages/cli/script/ripgrep.ts
+@@ -6,6 +6,8 @@ import { extraction, PLATFORM, VERSION } from "../../core/src/ripgrep/release"
+ 
+ // ripgrep is dual-licensed under the Unlicense and MIT, so the release executables can carry it unmodified.
+ export async function resolveRipgrep(target: { readonly os: string; readonly arch: string; readonly abi?: "musl" }) {
++  const loong64 = process.env.OPENCODE_RG_BIN
++  if (loong64) return withHash(path.resolve(loong64))
+   // x64 Linux has only a musl build, which also runs on glibc; arm64 has one of each.
+   const musl = target.os === "linux" && target.arch === "arm64" && target.abi === "musl"
+   const config = PLATFORM[`${target.arch}-${target.os}${musl ? "-musl" : ""}` as keyof typeof PLATFORM]
+diff --git a/packages/process-daemon/build.rs b/packages/process-daemon/build.rs
+index 1dbf8428..30fc7065 100644
+--- a/packages/process-daemon/build.rs
++++ b/packages/process-daemon/build.rs
+@@ -110,6 +110,7 @@ fn main() {
+             "aarch64-unknown-linux-gnu" => "aarch64-linux-gnu",
+             "x86_64-unknown-linux-musl" => "x86_64-linux-musl",
+             "aarch64-unknown-linux-musl" => "aarch64-linux-musl",
++            "loongarch64-unknown-linux-gnu" => "loongarch64-linux-gnu",
+             "x86_64-apple-darwin" => "x86_64-macos",
+             "aarch64-apple-darwin" => "aarch64-macos",
+             "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
+diff --git a/script/native-arch.ts b/script/native-arch.ts
+index 0609856c..7c20b0b8 100644
+--- a/script/native-arch.ts
++++ b/script/native-arch.ts
+@@ -9,7 +9,7 @@ type Image = {
+ }
+ 
+ const PE_MACHINES: Record<number, string> = { 0x8664: "x64", 0xaa64: "arm64", 0x014c: "x86", 0x01c4: "arm" }
+-const ELF_MACHINES: Record<number, string> = { 62: "x64", 183: "arm64", 3: "x86", 40: "arm" }
++const ELF_MACHINES: Record<number, string> = { 62: "x64", 183: "arm64", 3: "x86", 40: "arm", 258: "loong64" }
+ const MACHO_CPUS: Record<number, string> = { 0x01000007: "x64", 0x0100000c: "arm64", 7: "x86", 12: "arm" }
+ 
+ export namespace NativeArch {
+@@ -29,7 +29,7 @@ export namespace NativeArch {
+    * wrong-architecture library loads only on the machine that needs it, so it ships unnoticed: 2.0.27's ARM64
+    * Windows CLI embedded an x64 rust_pty.dll and could not open a terminal.
+    */
+-  export async function verify(file: string, arch: "x64" | "arm64") {
++  export async function verify(file: string, arch: "x64" | "arm64" | "loong64") {
+     const found = images(await readFile(file))
+     if (found[0]?.offset !== 0) throw new Error(`${file} is not a native executable or library`)
+     const wrong = found.filter((image) => !image.arches.includes(arch))

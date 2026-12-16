@@ -1,0 +1,10 @@
+--- a/build.rs
++++ b/build.rs
+@@ -7,6 +7,7 @@
+     ("aarch64-unknown-linux-gnu", "aarch64-linux", "libopentui.so", "linux-arm64"),
+     ("x86_64-unknown-linux-musl", "x86_64-linux-musl", "libopentui.so", "linux-x64-musl"),
+     ("aarch64-unknown-linux-musl", "aarch64-linux-musl", "libopentui.so", "linux-arm64-musl"),
++    ("loongarch64-unknown-linux-gnu", "loongarch64-linux", "libopentui.so", "linux-loong64"),
+     ("aarch64-apple-darwin", "aarch64-macos", "libopentui.dylib", "darwin-arm64"),
+     ("x86_64-apple-darwin", "x86_64-macos", "libopentui.dylib", "darwin-x64"),
+     ("x86_64-pc-windows-msvc", "x86_64-windows", "opentui.dll", "windows-x64"),

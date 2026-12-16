@@ -1,6 +1,6 @@
 # opencode-loong64
 
-opencode `1.19.6` 的 LoongArch64 构建配方（仅补丁、脚本与说明，不含上游源码和二进制）。
+opencode 的 LoongArch64（loong64，glibc ≤ 2.38）构建配方：包含 `1.19.6`、`2.5.1`（`@opencode/cli` 新结构）以及 `cli-rs`（`opencode-native`，`cli-rs-v0.1.0-preview.6`）。仓库只含补丁、脚本与说明，不含上游源码和二进制。
 
 ## 目录
 
@@ -8,25 +8,36 @@ opencode `1.19.6` 的 LoongArch64 构建配方（仅补丁、脚本与说明，�
 .
 ├── README.md
 ├── patches
-│   └── opencode-1.19.6-loong64.patch   # 5 个文件的 LoongArch64 适配补丁
+│   ├── opencode-1.19.6-loong64.patch          # 1.19.6 适配
+│   ├── opencode-2.5.1-loong64.patch           # 2.5.1 适配（cli/process-daemon/ws/架构校验）
+│   ├── opentui-loong64.patch                  # opentui 0.9.13 / 0.9.15 build.zig（__loongarch_grlen + ghosttyVt）
+│   ├── opentui-sys-0.9.15-loongarch64.patch   # opentui-sys crate 增加 loongarch64 target
+│   └── nix-0.25.1-loongarch64.patch           # bun-pty 依赖的 nix 0.25.1 ioctl cfg
 └── scripts
-    ├── check-glibc.sh                  # 校验 ELF 的 GLIBC 需求上限
-    ├── fetch-bun.sh                    # 获取 phorcys/bun-loong64 预编译 bun
-    ├── build-opentui.sh                # Zig 交叉编译 libopentui.so
-    ├── build-fff.sh                    # Rust 交叉编译 libfff_c.so
-    ├── build-parcel-watcher.sh         # g++ 交叉编译 watcher.node
-    ├── build-deps.sh                   # 依次准备上述全部原生依赖
-    └── build-opencode.sh               # 应用补丁、构建 Web UI、编译二进制并打包
+    ├── check-glibc.sh                # 校验 ELF 的 GLIBC 需求上限
+    ├── fetch-bun.sh                  # 获取 phorcys/bun-loong64 预编译 bun 1.4.0
+    ├── build-opentui.sh              # 1.19.6: Zig 0.15.2 编译 opentui 0.4.5
+    ├── build-opentui-zig.sh          # 2.5.1/cli-rs: Zig 0.17.1 编译 opentui 0.9.13 / 0.9.15
+    ├── build-fff.sh                  # Rust 交叉编译 libfff_c.so
+    ├── build-parcel-watcher.sh       # g++ 交叉编译 watcher.node
+    ├── build-ripgrep.sh              # Rust 交叉编译 ripgrep 16.0.0
+    ├── build-bun-pty-rust.sh         # Rust 交叉编译 bun-pty 的 librust_pty.so
+    ├── build-opencode-pty.sh         # Rust + Ghostty(Zig 0.16.0) 编译 opencode-pty
+    ├── build-deps.sh                 # 1.19.6 依赖
+    ├── build-deps-251.sh             # 2.5.1 / cli-rs 依赖
+    ├── build-opencode.sh             # 1.19.6 构建 + 打包
+    ├── build-opencode-251.sh         # 2.5.1 构建 + 打包
+    └── build-cli-rs.sh               # cli-rs 构建 + 打包
 ```
 
 ## 依赖
 
-- 宿主为 x86_64 Linux，具备 `git`、`curl`、`python3`、`npm`（或兼容 `npm pack`）
-- `qemu-loongarch64`，以及 LoongArch64 glibc 2.38 sysroot（用于 `qemu -L`）
-- 交叉工具链：`loongarch64-linux-gnu-gcc/g++/ar`（需链接 glibc 2.38 sysroot，可用 `CROSS_CC/CROSS_CXX/CROSS_AR` 指向包装脚本）
-- Node 头文件（`NODE_INCLUDE`，默认 `/usr/include/node`）
-- Rust 工具链（`rustup target add loongarch64-unknown-linux-gnu`，脚本会尝试安装）
-- 系统包：`zig` 由脚本下载到 `work/deps/zig`，无需系统安装
+- 宿主 x86_64 Linux：`git`、`curl`、`python3`、`npm`、`patch`、`qemu-loongarch64`
+- LoongArch64 glibc 2.38 sysroot（`SYSROOT`，供 `qemu -L` / 交叉链接）
+- 交叉工具链：`loongarch64-linux-gnu-gcc/g++/ar`（可用 `CROSS_CC/CROSS_CXX/CROSS_AR` 指向包装脚本）
+- Rust 工具链（rustup）：`rustup target add loongarch64-unknown-linux-gnu`；`process-daemon` 可用 `RUST_TOOLCHAIN` 指定带该 target 的工具链
+- Zig 由脚本自动下载到 `work/deps`（0.15.2 / 0.16.0 / 0.17.1）
+- `NODE_INCLUDE`（默认 `/usr/include/node`，编译 watcher.node 用）
 
 ## 用法
 
@@ -37,37 +48,66 @@ export CROSS_CC=/path/to/loongarch64-cross-gcc
 export CROSS_CXX=/path/to/loongarch64-cross-g++
 export CROSS_AR=/path/to/loongarch64-linux-gnu-ar
 
-scripts/build-deps.sh        # 生成 work/deps/{bun,bun-host,zig,opentui,fff,parcel-watcher}
-scripts/build-opencode.sh    # 生成 work/out/{opencode-linux-loong64.tar.gz,*.tgz,SHA256SUMS}
+# 1.19.6
+scripts/build-deps.sh
+scripts/build-opencode.sh
 
-scripts/check-glibc.sh 2.38 work/deps/bun/bun work/deps/opentui/libopentui.so \
+# 2.5.1 + cli-rs
+scripts/build-deps-251.sh        # opentui 0.9.13/0.9.15、ripgrep、bun-pty、fff、watcher
+scripts/build-opencode-251.sh    # 含 process-daemon(opencode-pty)、Web UI、打包
+scripts/build-cli-rs.sh          # 依赖上一步产出的 opencode 2.5.1 服务端
+
+scripts/check-glibc.sh 2.38 \
+  work/deps/bun/bun work/deps/opentui-0.9.13/libopentui.so \
+  work/deps/opentui-0.9.15/libopentui.so work/deps/bun-pty/librust_pty.so \
+  work/deps/opencode-pty/opencode-pty work/deps/ripgrep/rg \
   work/deps/fff/libfff_c.so work/deps/parcel-watcher/watcher.node \
-  work/opencode/packages/opencode/dist/opencode-linux-loong64/bin/*
+  work/opencode-2.5.1/packages/cli/dist/cli-linux-loong64/bin/* \
+  work/cli-rs-target/loongarch64-unknown-linux-gnu/dist/opencode-native
 ```
 
-可用环境变量：`WORK`（默认 `./work`）、`DEPS`（默认 `$WORK/deps`）、`OUT`（默认 `$WORK/out`）、`OC_VERSION`（默认 `1.19.6`）。
-
-## 补丁内容
-
-- `packages/opencode/script/build.ts`：新增 `linux/loong64` 目标，打包 `libopentui.so` / `parcel-watcher.node` / `libfff_c.so` 三个 sidecar，重写 OpenTUI 与 fff 的原生库加载路径，loong64 关闭压缩与代码分割，修复 isolated install 下的 babel preset 路径
-- `packages/opencode/script/postinstall.mjs`：安装 npm 包时一并复制 `bin/` 下的 sidecar
-- `packages/core/src/filesystem/watcher.ts`：loong64 从可执行文件旁加载 `parcel-watcher.node`
-- `packages/opencode/src/index.ts`：预先加载 `@opentui/core`
-- `package.json`：`packageManager` 固定 `bun@1.4.0`
+可用环境变量：`WORK`、`DEPS`、`OUT`、`OC_VERSION`（默认 `2.5.1`）、`OC_SRC`、`CLI_RS_TAG`、`CLI_RS_VERSION`、`RUST_TOOLCHAIN` 等。
 
 ## 产物
 
-- `work/out/opencode-linux-loong64.tar.gz`：独立目录包（`opencode` + 3 个 sidecar）
-- `work/out/opencode-linux-loong64-1.19.6.tgz`：npm 平台包
-- `work/out/opencode-ai-1.19.6.tgz`：npm 安装器包
-- `work/out/SHA256SUMS`
+```
+work/out/
+├── opencode/                                # 1.19.6
+│   ├── opencode-linux-loong64.tar.gz
+│   ├── opencode-linux-loong64-1.19.6.tgz
+│   └── opencode-ai-1.19.6.tgz
+├── opencode-2.5.1/
+│   ├── opencode-linux-loong64.tar.gz        # opencode + 4 个 sidecar
+│   ├── opencode-cli-linux-loong64-2.5.1.tgz # @opencode/cli-linux-loong64
+│   └── opencode-cli-2.5.1.tgz               # @opencode/cli（postinstall 复制 sidecar）
+└── cli-rs/
+    ├── opencode-native-0.1.0-preview.6-loongarch64-unknown-linux-gnu.tar.gz
+    └── SHA256SUMS                           # 内含 opencode-native + opencode 2.5.1 + sidecars + opencode.version
+```
+
+## 2.5.1 / cli-rs 适配要点
+
+- **opencode-2.5.1-loong64.patch**
+  - `packages/cli/script/build.ts`：新增 `linux/loong64` 目标；`libopentui.so`、`parcel-watcher.node`、`libfff_c.so`、`librust_pty.so` 作为 sidecar 放到可执行文件旁；OpenTUI/fff/bun-pty 通过 Bun 插件改写到 `dirname(process.execPath)`；不打包 iroh；loong64 关闭 minify/bytecode/splitting；`ws` 只导出 bun 1.4.0 内置模块已有的名字。
+  - `script/native-arch.ts`：ELF machine `258 -> loong64`。
+  - `packages/cli/script/opencode-pty.ts` / `ripgrep.ts`：接受 loong64 并允许用 `OPENCODE_PTY_BIN`、`OPENCODE_RG_BIN` 指定本地交叉产物。
+  - `packages/cli/script/app-assets.ts`：允许直接复用宿主机 bun 预构建的 Web UI。
+  - `packages/process-daemon/build.rs`：增加 `loongarch64-unknown-linux-gnu -> loongarch64-linux-gnu` 的 Zig target。
+- **opentui 0.9.x**：Zig 0.17.1 的 `translate-c` 需定义 `__loongarch_grlen=64`，`ghosttyVtAvailable` 加入 `.loongarch64`（`patches/opentui-loong64.patch`）。
+- **opencode-pty**：Ghostty 依赖 Zig 0.16.0；脚本预取 arocc / zigimg 到 Zig 缓存后由 cargo 交叉编译。
+- **bun-pty**：`@lydell/node-pty` 的内部 PTY 由 bun-pty 的 `librust_pty.so` 提供，bun-pty 的 `portable-pty 0.8.1 -> nix 0.25.1` 需补 loongarch64 ioctl cfg。
+- **cli-rs**：`opentui-sys` 0.9.15 的 `TARGETS` 加入 `loongarch64-unknown-linux-gnu`，链接本地交叉编译的 `libopentui.a`（Zig 0.17.1 + glibc 2.36）；产物与 opencode 2.5.1 服务端、sidecar 和 `opencode.version` 同目录打包。
 
 ## 参考资料
 
 - https://github.com/phorcys/opencode-loong64
 - https://github.com/phorcys/bun-loong64
 - https://github.com/phorcys/opentui-loong64
+- https://github.com/anomalyco/opencode
+- https://github.com/anomalyco/opentui
+- https://github.com/oven-sh/bun
 - https://github.com/dmtrKovalenko/fff
 - https://github.com/parcel-bundler/watcher
-- https://github.com/anomalyco/opencode
-- https://github.com/oven-sh/bun
+- https://github.com/sursaone/bun-pty
+- https://github.com/ghostty-org/ghostty
+- https://github.com/BurntSushi/ripgrep

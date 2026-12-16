@@ -1,0 +1,35 @@
+--- a/packages/native/build.zig
++++ b/packages/native/build.zig
+@@ -478,7 +478,7 @@
+ 
+ fn ghosttyVtAvailable(target: std.Build.ResolvedTarget) bool {
+     switch (target.result.cpu.arch) {
+-        .x86_64, .aarch64 => {},
++        .x86_64, .aarch64, .loongarch64 => {},
+         else => return false,
+     }
+     return switch (target.result.os.tag) {
+@@ -501,6 +501,7 @@
+         .optimize = optimize,
+     });
+     miniaudio_translate.addIncludePath(b.path("src"));
++    if (target.result.cpu.arch == .loongarch64) miniaudio_translate.defineCMacro("__loongarch_grlen", "64");
+     module.addImport("miniaudio", miniaudio_translate.createModule());
+ 
+     const yoga_dep = b.dependency("yoga", .{});
+@@ -510,6 +511,7 @@
+         .optimize = optimize,
+     });
+     yoga_translate.addIncludePath(yoga_dep.path(""));
++    if (target.result.cpu.arch == .loongarch64) yoga_translate.defineCMacro("__loongarch_grlen", "64");
+     module.addImport("yoga", yoga_translate.createModule());
+     addContextABIHeader(b, module, optimize, target);
+ }
+@@ -525,6 +527,7 @@
+         .target = target,
+         .optimize = optimize,
+     });
++    if (target.result.cpu.arch == .loongarch64) header.defineCMacro("__loongarch_grlen", "64");
+     module.addImport("context_abi_c", header.createModule());
+ }
+ 

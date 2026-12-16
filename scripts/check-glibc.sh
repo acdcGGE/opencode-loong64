@@ -8,7 +8,7 @@ shift
 rc=0
 
 for f in "$@"; do
-  highest=$(readelf -V "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
+  highest=$(readelf -V "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -Vu | tail -1 || true)
   if [ -z "$highest" ]; then
     echo "SKIP  $f (no GLIBC version info)"
     continue
