@@ -98,7 +98,7 @@ work/out/
 - **opencode-pty**：Ghostty 依赖 Zig 0.16.0；脚本预取 arocc / zigimg 到 Zig 缓存后由 cargo 交叉编译。
 - **bun-pty**：`@lydell/node-pty` 的内部 PTY 由 bun-pty 的 `librust_pty.so` 提供，bun-pty 的 `portable-pty 0.8.1 -> nix 0.25.1` 需补 loongarch64 ioctl cfg。
 - **cli-rs**：`opentui-sys` 0.9.15 的 `TARGETS` 加入 `loongarch64-unknown-linux-gnu`，链接本地交叉编译的 `libopentui.a`（Zig 0.17.1 + glibc 2.36）；产物与 opencode 2.5.1 服务端、sidecar 和 `opencode.version` 同目录打包。
-- **运行时库与 wrapper**：Bun 1.4.0 依赖 ICU 78、libstdc++（`CXXABI_1.3.15`，GCC 16）与 libgcc_s；Deepin 25 实机只有 ICU 74 / libstdc++ 0.32，因此把 sysroot 的 `libicui18n.so.78`、`libicuuc.so.78`、`libicudata.so.78`、`libstdc++.so.6`、`libgcc_s.so.1` 随包附带到 `bin/`，由 `bin/opencode` wrapper 设置 `LD_LIBRARY_PATH=$DIR` 后 `exec opencode.bin`。
+- **运行时库与 wrapper**：Bun 1.4.0 本身只依赖 libc/ICU 78，但 `libicui18n.so.78` 需要 libstdc++ 的 `CXXABI_1.3.15`（GCC 14.1+）与 `GLIBCXX_3.4.30`（GCC 12.1+）以及 libgcc_s；Deepin 25 实机只有 ICU 74 / libstdc++ 0.32（GCC 13.2），因此把 sysroot（GCC 16.2）的 `libicui18n.so.78`、`libicuuc.so.78`、`libicudata.so.78`、`libstdc++.so.6`（6.0.36）、`libgcc_s.so.1` 随包附带到 `bin/`，由 `bin/opencode` wrapper 设置 `LD_LIBRARY_PATH=$DIR` 后 `exec opencode.bin`。构建侧唯一由 g++ 编译的 C++ 代码是 `parcel-watcher.node`（`-std=c++17`），其余 native 模块为 Rust 或 Zig；但配方固定使用 GCC 16.2 交叉工具链 + glibc 2.38 sysroot 以保持一致。
 - **Bun JIT 规避**：Bun 1.4.0（loong64）的 JavaScriptCore JIT 在实机上编译一段时间后会破坏服务端认证判断（`serve` 就绪约 1 秒后所有合法 Basic 请求变成 401，TUI 因此报 `UnauthorizedError` / `Data migration failed`；关 JIT 则稳定）。wrapper 默认设置 `BUN_JSC_useJIT=0`（已设置时尊重外部值），opencode 2.5.1 与 cli-rs 均通过该 wrapper 启动服务端。
 
 ## 实机验证
