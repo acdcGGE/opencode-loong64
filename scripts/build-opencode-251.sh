@@ -152,8 +152,8 @@ EOF
 (cd "$STAGE" && npm pack --pack-destination "$PKG_OUT" >/dev/null)
 rm -rf "$PKG_OUT/stage"
 
-(cd "$PKG_OUT" && sha256sum \
-  opencode-linux-loong64.tar.gz \
-  "opencode-cli-linux-loong64-$OC_VERSION.tgz" \
-  "opencode-cli-$OC_VERSION.tgz" > SHA256SUMS)
+# 6c. CLI deb（/opt/opencode + /usr/bin/opencode）；并刷新 SHA256SUMS
+OC_VERSION="$OC_VERSION" OC_SRC="$OC_SRC" WORK="$WORK" OUT="$OUT" PKG_OUT="$PKG_OUT" \
+  DEB_REVISION="${DEB_REVISION:-1}" \
+  "$ROOT/scripts/make-opencode-cli-deb.sh"
 ls -la "$PKG_OUT"

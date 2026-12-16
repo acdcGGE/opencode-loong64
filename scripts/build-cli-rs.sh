@@ -79,5 +79,8 @@ cp "$SRC/LICENSE" "$PKG/LICENSE" 2>/dev/null || true
 
 mkdir -p "$OUT/cli-rs"
 tar -C "$OUT/cli-rs" -czf "$OUT/cli-rs/$NAME.tar.gz" "$NAME"
-(cd "$OUT/cli-rs" && sha256sum "$NAME.tar.gz" > SHA256SUMS)
+# 5. deb（/opt/opencode-native + /usr/bin/opencode-native）；并刷新 SHA256SUMS
+CLI_RS_VERSION="$CLI_RS_VERSION" WORK="$WORK" OUT="$OUT" PKG_OUT="$OUT/cli-rs" \
+  DEB_REVISION="${DEB_REVISION:-1}" \
+  "$ROOT/scripts/make-opencode-native-deb.sh"
 ls -la "$OUT/cli-rs"
